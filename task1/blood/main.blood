@@ -1,0 +1,483 @@
+// Task 1: Hybrid Search (BM25 + 384d Float32 Cosine + RRF Top-10) in Blood 0.0.26
+// Track A: Zero-dep, identical algorithm + FNV-1a hasher, single-threaded.
+
+const DIM: u64 = 384
+const K1: f64 = 1.5
+const B_PARAM: f64 = 0.75
+const RRF_K: f64 = 60.0
+const TOP_CANDIDATES: u64 = 100
+const TOP_K: u64 = 10
+const WARMUP: u64 = 5
+
+@derive(Copy)
+pub struct Posting {
+    pub doc_id: u32,
+    pub tf: u32,
+}
+
+@derive(Copy)
+pub struct ScoreF64 {
+    pub doc_id: u32,
+    pub score: f64,
+}
+
+@derive(Copy)
+pub struct ScoreF32 {
+    pub doc_id: u32,
+    pub score: f32,
+}
+
+@derive(Copy)
+pub struct MemInfo {
+    pub rss_kb: u64,
+    pub hwm_kb: u64,
+}
+
+@overflow(wrap)
+fn fnv1a_range(bytes: [u8], start: u64, end: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = start
+    while i < end {
+        h = h ^ bytes[i].to_u64()
+        h = h * 0x100000001b3
+        i += 1
+    }
+    h
+}
+
+@overflow(wrap)
+fn update_checksum(cs: u64, doc_id: u32, r_idx: u64, qi: u64) -> u64 {
+    let term: u64 = (doc_id.to_u64() + 1) * (r_idx + 17) * (qi + 1)
+    cs ^ term
+}
+
+fn read_proc_mem_kb() -> MemInfo needs { std.sys.Fs } {
+    let rss: u64 = 0
+    let hwm: u64 = 0
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => return MemInfo { rss_kb: 0, hwm_kb: 0 } }
+    let lines = text.lines()
+    for line in lines {
+        if line.starts_with("VmRSS:") {
+            let parts = line.split(" ")
+            for p in parts {
+                let t = p.trim()
+                if !t.is_empty() && t != "VmRSS:" && t != "kB" {
+                    let v = std.text.parse_u64(t) catch { _ => 0 }
+                    if v > 0 {
+                        rss = v
+                        break
+                    }
+                }
+            }
+        } else if line.starts_with("VmHWM:") {
+            let parts = line.split(" ")
+            for p in parts {
+                let t = p.trim()
+                if !t.is_empty() && t != "VmHWM:" && t != "kB" {
+                    let v = std.text.parse_u64(t) catch { _ => 0 }
+                    if v > 0 {
+                        hwm = v
+                        break
+                    }
+                }
+            }
+        }
+    }
+    MemInfo { rss_kb: rss, hwm_kb: hwm }
+}
+
+fn read_f32_le(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let n = raw.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let bits = std.bytes.load_u32_le(raw, i * 4)
+        out.push(std.f32.from_bits(bits))
+        i += 1
+    }
+    out
+}
+
+fn cmp_f64_desc(a: ScoreF64, b: ScoreF64) -> Ordering {
+    if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else if a.doc_id < b.doc_id {
+        .Less
+    } else if a.doc_id > b.doc_id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn cmp_f32_desc(a: ScoreF32, b: ScoreF32) -> Ordering {
+    if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else if a.doc_id < b.doc_id {
+        .Less
+    } else if a.doc_id > b.doc_id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+fn vec_contains_u64(v: [u64], limit: u64, target: u64) -> bool {
+    let i: u64 = 0
+    while i < limit {
+        if v[i] == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn parse_line_hashes(line: str) -> Vec<u64> {
+    let bytes = std.bytes.of_str(line)
+    let n = bytes.len()
+    let hashes: Vec<u64> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || bytes[i] == 32 {
+            if i > start {
+                hashes.push(fnv1a_range(bytes, start, i))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    hashes
+}
+
+// Maintain top-K sorted descending in small buffer of size <= TOP_CANDIDATES
+fn insert_top_f64(mut top: Vec<ScoreF64>, cand: ScoreF64, limit: u64) {
+    let len = top.len()
+    if len == limit {
+        let last = top[len - 1]
+        if cmp_f64_desc(cand, last) != .Less {
+            return
+        }
+        top[len - 1] = cand
+    } else {
+        top.push(cand)
+    }
+    let idx = top.len() - 1
+    while idx > 0 {
+        let prev = top[idx - 1]
+        if cmp_f64_desc(top[idx], prev) == .Less {
+            top[idx - 1] = top[idx]
+            top[idx] = prev
+            idx -= 1
+        } else {
+            break
+        }
+    }
+}
+
+fn insert_top_f32(mut top: Vec<ScoreF32>, cand: ScoreF32, limit: u64) {
+    let len = top.len()
+    if len == limit {
+        let last = top[len - 1]
+        if cmp_f32_desc(cand, last) != .Less {
+            return
+        }
+        top[len - 1] = cand
+    } else {
+        top.push(cand)
+    }
+    let idx = top.len() - 1
+    while idx > 0 {
+        let prev = top[idx - 1]
+        if cmp_f32_desc(top[idx], prev) == .Less {
+            top[idx - 1] = top[idx]
+            top[idx] = prev
+            idx -= 1
+        } else {
+            break
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.write_out("Usage: task1_blood <data_dir> [label]\n")?
+            return 1
+        }
+        let data_dir = args[0].clone()
+        let label = if args.len() >= 2 { args[1].clone() } else { "blood-trackA".clone() }
+
+        let t_load_start = std.sys.Clock.now()
+
+        let docs_path = "$data_dir/docs.txt"
+        let docs_str = std.sys.Fs.read_text(docs_path)?
+        let doc_lines = docs_str.lines()
+        let n_docs = doc_lines.len()
+
+        // Term hash -> term_id (0..n_terms), postings stored in flat Vec<Vec<Posting>>
+        let term_to_id: Map<u64, u64> = Map.new()
+        let postings: Vec<Vec<Posting>> = []
+        let doc_lens: Vec<u32> = Vec.with_capacity(n_docs)
+        let total_len: u64 = 0
+
+        let tf_keys: Vec<u64> = []
+        let tf_vals: Vec<u32> = []
+
+        let doc_id: u64 = 0
+        while doc_id < n_docs {
+            let hashes = parse_line_hashes(doc_lines[doc_id])
+            let dl = hashes.len()
+            doc_lens.push(dl.to_u32())
+            total_len += dl
+
+            tf_keys.clear()
+            tf_vals.clear()
+            for h in hashes {
+                let found: bool = false
+                let j: u64 = 0
+                while j < tf_keys.len() {
+                    if tf_keys[j] == h {
+                        tf_vals[j] += 1
+                        found = true
+                        break
+                    }
+                    j += 1
+                }
+                if !found {
+                    tf_keys.push(h)
+                    tf_vals.push(1)
+                }
+            }
+
+            let k: u64 = 0
+            while k < tf_keys.len() {
+                let th = tf_keys[k]
+                let tf = tf_vals[k]
+                let tid: u64 = 0
+                if term_to_id.get_cloned(th) is .Some(existing) {
+                    tid = existing
+                } else {
+                    tid = postings.len()
+                    term_to_id.insert(th, tid)
+                    postings.push([])
+                }
+                postings[tid].push(Posting { doc_id: doc_id.to_u32(), tf: tf })
+                k += 1
+            }
+            doc_id += 1
+        }
+
+        let avgdl: f64 = total_len.to_f64() / n_docs.to_f64()
+        let n_terms = postings.len()
+        let idfs: Vec<f64> = Vec.with_capacity(n_terms)
+        let ti: u64 = 0
+        while ti < n_terms {
+            let df = postings[ti].len().to_f64()
+            let nf = n_docs.to_f64()
+            let val = std.f64.ln((nf - df + 0.5) / (df + 0.5) + 1.0)
+            idfs.push(val)
+            ti += 1
+        }
+
+        let vecs = read_f32_le("$data_dir/vecs.f32")?
+        let queries_str = std.sys.Fs.read_text("$data_dir/queries.txt")?
+        let q_lines = queries_str.lines()
+        let n_queries = q_lines.len()
+        let queries: Vec<Vec<u64>> = Vec.with_capacity(n_queries)
+        for ql in q_lines {
+            queries.push(parse_line_hashes(ql))
+        }
+        let qvecs = read_f32_le("$data_dir/qvecs.f32")?
+
+        let load_ms: f64 = (std.sys.Clock.now() - t_load_start).to_f64() / 1_000_000.0
+        let mem_load = read_proc_mem_kb()
+
+        // Scratch buffers
+        let bm25_scores: Vec<f64> = Vec.with_capacity(n_docs)
+        let di: u64 = 0
+        while di < n_docs {
+            bm25_scores.push(0.0)
+            di += 1
+        }
+        let bm25_touched: Vec<u32> = Vec.with_capacity(n_docs)
+        let bm25_top: Vec<ScoreF64> = Vec.with_capacity(TOP_CANDIDATES)
+        let dense_top: Vec<ScoreF32> = Vec.with_capacity(TOP_CANDIDATES)
+        let rrf_ids: Vec<u32> = Vec.with_capacity(TOP_CANDIDATES * 2)
+        let rrf_scores: Vec<f64> = Vec.with_capacity(TOP_CANDIDATES * 2)
+        let rrf_top: Vec<ScoreF64> = Vec.with_capacity(TOP_K)
+
+        let times_ms: Vec<f64> = Vec.with_capacity(n_queries)
+        let checksum: u64 = 0
+        let sample_out: Vec<Vec<u32>> = []
+
+        let qi: u64 = 0
+        while qi < n_queries {
+            let t0 = std.sys.Clock.now()
+
+            // 1) BM25
+            bm25_touched.clear()
+            let qh = queries[qi]
+            let qidx: u64 = 0
+            while qidx < qh.len() {
+                let th = qh[qidx]
+                if !vec_contains_u64(qh, qidx, th) {
+                    if term_to_id.get_cloned(th) is .Some(tid) {
+                        let t_idf = idfs[tid]
+                        let plist = postings[tid]
+                        let pi: u64 = 0
+                        while pi < plist.len() {
+                            let p = plist[pi]
+                            let d = p.doc_id.to_u64()
+                            if bm25_scores[d] == 0.0 {
+                                bm25_touched.push(p.doc_id)
+                            }
+                            let dl = doc_lens[d].to_f64()
+                            let tff = p.tf.to_f64()
+                            let denom = tff + K1 * (1.0 - B_PARAM + B_PARAM * (dl / avgdl))
+                            bm25_scores[d] += t_idf * (tff * (K1 + 1.0)) / denom
+                            pi += 1
+                        }
+                    }
+                }
+                qidx += 1
+            }
+
+            bm25_top.clear()
+            let ti2: u64 = 0
+            while ti2 < bm25_touched.len() {
+                let doc_id_u32 = bm25_touched[ti2]
+                let d = doc_id_u32.to_u64()
+                let sc = bm25_scores[d]
+                bm25_scores[d] = 0.0
+                insert_top_f64(mut bm25_top, ScoreF64 { doc_id: doc_id_u32, score: sc }, TOP_CANDIDATES)
+                ti2 += 1
+            }
+
+            // 2) Dense 384d float32 dot product
+            dense_top.clear()
+            let q_base = qi * DIM
+            let d_idx: u64 = 0
+            while d_idx < n_docs {
+                let v_base = d_idx * DIM
+                let acc: f32 = 0.0
+                let j: u64 = 0
+                while j < DIM {
+                    acc += vecs[v_base + j] * qvecs[q_base + j]
+                    j += 1
+                }
+                insert_top_f32(mut dense_top, ScoreF32 { doc_id: d_idx.to_u32(), score: acc }, TOP_CANDIDATES)
+                d_idx += 1
+            }
+
+            // 3) RRF Top-10
+            rrf_ids.clear()
+            rrf_scores.clear()
+            let r1: u64 = 0
+            while r1 < bm25_top.len() {
+                let id1 = bm25_top[r1].doc_id
+                let add1 = 1.0 / (RRF_K + (r1 + 1).to_f64())
+                rrf_ids.push(id1)
+                rrf_scores.push(add1)
+                r1 += 1
+            }
+            let r2: u64 = 0
+            while r2 < dense_top.len() {
+                let id2 = dense_top[r2].doc_id
+                let add2 = 1.0 / (RRF_K + (r2 + 1).to_f64())
+                let found2: bool = false
+                let m: u64 = 0
+                while m < rrf_ids.len() {
+                    if rrf_ids[m] == id2 {
+                        rrf_scores[m] += add2
+                        found2 = true
+                        break
+                    }
+                    m += 1
+                }
+                if !found2 {
+                    rrf_ids.push(id2)
+                    rrf_scores.push(add2)
+                }
+                r2 += 1
+            }
+
+            rrf_top.clear()
+            let m2: u64 = 0
+            while m2 < rrf_ids.len() {
+                insert_top_f64(mut rrf_top, ScoreF64 { doc_id: rrf_ids[m2], score: rrf_scores[m2] }, TOP_K)
+                m2 += 1
+            }
+
+            let elapsed_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+
+            if qi >= WARMUP {
+                times_ms.push(elapsed_ms)
+                let row: Vec<u32> = []
+                let ri: u64 = 0
+                while ri < rrf_top.len() {
+                    let doc_u32 = rrf_top[ri].doc_id
+                    checksum = update_checksum(checksum, doc_u32, ri, qi)
+                    if sample_out.len() < 5 {
+                        row.push(doc_u32)
+                    }
+                    ri += 1
+                }
+                let _ = std.u64.black_box(checksum)
+                if sample_out.len() < 5 {
+                    sample_out.push(row)
+                }
+            }
+            qi += 1
+        }
+
+        let mem_query = read_proc_mem_kb()
+        let total_ms: f64 = 0.0
+        for t in times_ms {
+            total_ms += t
+        }
+        std.perf.stats.sort_f64(mut times_ms)
+        let nt = times_ms.len()
+        let median_ms = if nt % 2 == 1 {
+            times_ms[nt / 2]
+        } else {
+            0.5 * (times_ms[nt / 2 - 1] + times_ms[nt / 2])
+        }
+        let p95_idx = ((nt - 1).to_f64() * 0.95).to_u64()
+        let p99_idx = ((nt - 1).to_f64() * 0.99).to_u64()
+        let p95_ms = times_ms[p95_idx]
+        let p99_ms = times_ms[p99_idx]
+
+        let parts = data_dir.split("/")
+        let ds_name = parts[parts.len() - 1]
+
+        let out = "{\"lang\":\"$label\",\"dataset\":\"$ds_name\",\"n_docs\":$n_docs,\"load_index_ms\":$load_ms,\"query_median_ms\":$median_ms,\"query_p95_ms\":$p95_ms,\"query_p99_ms\":$p99_ms,\"query_total_ms\":$total_ms,\"rss_post_load_kb\":${mem_load.rss_kb},\"rss_post_query_kb\":${mem_query.rss_kb},\"hwm_peak_kb\":${mem_query.hwm_kb},\"checksum\":$checksum,\"top10_sample\":["
+        let si: u64 = 0
+        while si < sample_out.len() {
+            if si > 0 {
+                out.push(",")
+            }
+            out.push("[")
+            let sj: u64 = 0
+            while sj < sample_out[si].len() {
+                if sj > 0 {
+                    out.push(",")
+                }
+                out.push("${sample_out[si][sj]}")
+                sj += 1
+            }
+            out.push("]")
+            si += 1
+        }
+        out.push("]}\n")
+        std.sys.Stdio.write_out(out)?
+        0
+    }
+}

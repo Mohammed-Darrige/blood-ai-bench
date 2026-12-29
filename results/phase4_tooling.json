@@ -1,0 +1,56 @@
+{
+  "incremental_check_ms": {
+    "task1_blood_check": {
+      "median_ms": 16.61,
+      "all_ms": [
+        24.4,
+        14.78,
+        16.61,
+        16.67,
+        15.59
+      ]
+    },
+    "task1_rust_check": {
+      "median_ms": 52.14,
+      "all_ms": [
+        88.32,
+        51.33,
+        49.41,
+        52.14,
+        60.59
+      ]
+    },
+    "task2_blood_check": {
+      "median_ms": 17.3,
+      "all_ms": [
+        55.56,
+        21.36,
+        17.3,
+        17.18,
+        15.16
+      ]
+    },
+    "task2_rust_check": {
+      "median_ms": 54.35,
+      "all_ms": [
+        42.63,
+        54.35,
+        67.5,
+        54.54,
+        41.84
+      ]
+    }
+  },
+  "native_binary_bytes": {
+    "task1/task1_blood": 230240,
+    "task1/task1_rust_v3": 539832,
+    "task1/task1_rust_native": 541456,
+    "task2/task2_blood": 271696,
+    "task2/task2_rust_v3": 505136,
+    "task2/task2_rust_native": 505352
+  },
+  "property_tests": {
+    "python_hypothesis_100_cases_ms": 1644.87,
+    "python_hypothesis_pass": true
+  }
+}

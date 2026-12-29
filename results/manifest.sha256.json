@@ -1,0 +1,22 @@
+{
+  "pcore_probe_sec": {
+    "0": 0.1076,
+    "2": 0.1455,
+    "4": 0.1332,
+    "6": 0.118,
+    "8": 0.1421,
+    "10": 0.1253
+  },
+  "files": {
+    "task1_5k/docs.txt": "002862b5ea0621cac9bdda539397ec13ef9499d1bf757e3243ece52d6deae921",
+    "task1_5k/vecs.f32": "43787df0c067ff1a47350731d3c5afa640bd4a37bbb7120c22062d6924924be1",
+    "task1_5k/queries.txt": "2f42fabaf6632f57128247faa4ca0e656c6de375466165783b82b47e578e6f32",
+    "task1_5k/qvecs.f32": "efd2cd547380fcbc628406e6dcd3c03b17ca1a0b960b2c545afeeb858013a844",
+    "task1_50k/docs.txt": "56ad29c17e6b0de50f9f9ba5d4b24c533b4a3b5991ea39a61f3f88f9cd3aa587",
+    "task1_50k/vecs.f32": "b517866d9f730babafd99be114dfd463873fe58e6295fc9fa707158d621c7d7f",
+    "task1_50k/queries.txt": "67d5035f919b2c1be2d4da8f94bd337e16c9b503f3f9641397a1055ea3a61c26",
+    "task1_50k/qvecs.f32": "3abe6d97046b3621092427160f215c106c763e3561742dade42024518ccaa483",
+    "task2_bpe/train_500kb.txt": "f3c950437f5caf971ca41e2a166534a95134bee0140b487fc391477b9c0df4bd",
+    "task2_bpe/eval_10mb.txt": "fe7cba0f903f1eb75fa7de559c7d63bf82dc500a294ed8b674c7a81815ead3e9"
+  }
+}

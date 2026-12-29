@@ -1,0 +1,23 @@
+# Build artifacts & caches
+target/
+.blood/
+*.wasm
+task1/task1_blood
+task1/task1_rust_v3
+task1/task1_rust_native
+task2/task2_blood
+task2/task2_rust_v3
+task2/task2_rust_native
+
+# Generated datasets (recreate with scripts/generate_data.py)
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# OS
+.DS_Store
+Thumbs.db

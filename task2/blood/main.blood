@@ -1,0 +1,530 @@
+// Task 2: Byte-Level BPE Tokenizer (Train 500KB x 500 merges + Encode/Decode 10MB x 10) in Blood 0.0.26
+// Identical algorithm: array-backed doubly-linked list + binary max-heap + FNV-1a checksums.
+
+const NUM_MERGES: u64 = 500
+const EVAL_RUNS: u64 = 10
+
+@derive(Copy)
+pub struct MergePair {
+    pub a: u32,
+    pub b: u32,
+}
+
+@derive(Copy)
+pub struct HeapEntry {
+    pub count: u32,
+    pub pair: u32,
+}
+
+@derive(Copy)
+pub struct MemInfo {
+    pub rss_kb: u64,
+    pub hwm_kb: u64,
+}
+
+@overflow(wrap)
+fn fnv1a_u32_seq(seq: [u32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while i < seq.len() {
+        h = h ^ seq[i].to_u64()
+        h = h * 0x100000001b3
+        i += 1
+    }
+    h
+}
+
+fn read_proc_mem_kb() -> MemInfo needs { std.sys.Fs } {
+    let rss: u64 = 0
+    let hwm: u64 = 0
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => return MemInfo { rss_kb: 0, hwm_kb: 0 } }
+    let lines = text.lines()
+    for line in lines {
+        if line.starts_with("VmRSS:") {
+            let parts = line.split(" ")
+            for p in parts {
+                let t = p.trim()
+                if !t.is_empty() && t != "VmRSS:" && t != "kB" {
+                    let v = std.text.parse_u64(t) catch { _ => 0 }
+                    if v > 0 {
+                        rss = v
+                        break
+                    }
+                }
+            }
+        } else if line.starts_with("VmHWM:") {
+            let parts = line.split(" ")
+            for p in parts {
+                let t = p.trim()
+                if !t.is_empty() && t != "VmHWM:" && t != "kB" {
+                    let v = std.text.parse_u64(t) catch { _ => 0 }
+                    if v > 0 {
+                        hwm = v
+                        break
+                    }
+                }
+            }
+        }
+    }
+    MemInfo { rss_kb: rss, hwm_kb: hwm }
+}
+
+// Max-heap ordered by (count DESC, pair ASC)
+fn heap_higher(a: HeapEntry, b: HeapEntry) -> bool {
+    if a.count != b.count {
+        a.count > b.count
+    } else {
+        a.pair < b.pair
+    }
+}
+
+fn heap_push(mut heap: Vec<HeapEntry>, item: HeapEntry) {
+    heap.push(item)
+    let i = heap.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if heap_higher(heap[i], heap[parent]) {
+            let tmp = heap[parent]
+            heap[parent] = heap[i]
+            heap[i] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+fn heap_pop(mut heap: Vec<HeapEntry>) -> Option<HeapEntry> {
+    let n = heap.len()
+    if n == 0 {
+        return .None
+    }
+    let top = heap[0]
+    let last = heap[n - 1]
+    let _ = heap.pop() ?? top
+    let new_n = heap.len()
+    if new_n > 0 {
+        heap[0] = last
+        let i: u64 = 0
+        while true {
+            let left = i * 2 + 1
+            let right = left + 1
+            let best = i
+            if left < new_n && heap_higher(heap[left], heap[best]) {
+                best = left
+            }
+            if right < new_n && heap_higher(heap[right], heap[best]) {
+                best = right
+            }
+            if best != i {
+                let tmp = heap[i]
+                heap[i] = heap[best]
+                heap[best] = tmp
+                i = best
+            } else {
+                break
+            }
+        }
+    }
+    .Some(top)
+}
+
+fn pair_key(a: u32, b: u32) -> u32 {
+    (a << 16) | b
+}
+
+fn train_bpe(data: [u8], num_merges: u64) -> Vec<MergePair> {
+    let n = data.len()
+    let tok: Vec<u32> = Vec.with_capacity(n)
+    let prev: Vec<i32> = Vec.with_capacity(n)
+    let next: Vec<i32> = Vec.with_capacity(n)
+    let alive: Vec<u8> = Vec.with_capacity(n)
+
+    let i: u64 = 0
+    while i < n {
+        tok.push(data[i].to_u32())
+        prev.push(i.to_i32() - 1)
+        if i + 1 < n {
+            next.push((i + 1).to_i32())
+        } else {
+            next.push(-1)
+        }
+        alive.push(1)
+        i += 1
+    }
+
+    // pair_key -> slot_id; counts[slot], occ[slot]
+    let pair_to_slot: Map<u32, u64> = Map.new()
+    let slot_pair: Vec<u32> = []
+    let counts: Vec<u32> = []
+    let occ: Vec<Vec<u32>> = []
+
+    if n >= 2 {
+        let j: u64 = 0
+        while j < n - 1 {
+            let pk = pair_key(tok[j], tok[j + 1])
+            let slot: u64 = 0
+            if pair_to_slot.get_cloned(pk) is .Some(existing) {
+                slot = existing
+            } else {
+                slot = counts.len()
+                pair_to_slot.insert(pk, slot)
+                slot_pair.push(pk)
+                counts.push(0)
+                occ.push([])
+            }
+            counts[slot] += 1
+            occ[slot].push(j.to_u32())
+            j += 1
+        }
+    }
+
+    let heap: Vec<HeapEntry> = Vec.with_capacity(counts.len() * 2)
+    let si: u64 = 0
+    while si < counts.len() {
+        heap_push(mut heap, HeapEntry { count: counts[si], pair: slot_pair[si] })
+        si += 1
+    }
+
+    let merges: Vec<MergePair> = Vec.with_capacity(num_merges)
+
+    let m: u64 = 0
+    while m < num_merges {
+        let found_best: bool = false
+        let best_pk: u32 = 0
+        let best_slot: u64 = 0
+        while true {
+            if heap_pop(mut heap) is .Some(top) {
+                if pair_to_slot.get_cloned(top.pair) is .Some(sl) {
+                    let cur = counts[sl]
+                    if cur > 0 && cur == top.count {
+                        best_pk = top.pair
+                        best_slot = sl
+                        found_best = true
+                        break
+                    }
+                }
+            } else {
+                break
+            }
+        }
+        if !found_best {
+            break
+        }
+
+        let a: u32 = best_pk >> 16
+        let b: u32 = best_pk & 0xFFFF
+        let new_id: u32 = (256 + m).to_u32()
+        merges.push(MergePair { a: a, b: b })
+
+        let positions = occ[best_slot].clone()
+        occ[best_slot].clear()
+        std.slice.sort_u32(mut positions)
+
+        let prev_pos: i64 = -1
+        let pi: u64 = 0
+        while pi < positions.len() {
+            let p_u32 = positions[pi]
+            pi += 1
+            if p_u32.to_i64() == prev_pos {
+                continue
+            }
+            prev_pos = p_u32.to_i64()
+            let p = p_u32.to_u64()
+            if alive[p] == 0 {
+                continue
+            }
+            let q_i = next[p]
+            if q_i < 0 {
+                continue
+            }
+            let q = q_i.to_u64()
+            if tok[p] != a || tok[q] != b {
+                continue
+            }
+
+            let left = prev[p]
+            let right = next[q]
+
+            if left >= 0 {
+                let l = left.to_u64()
+                let old_l = pair_key(tok[l], a)
+                if pair_to_slot.get_cloned(old_l) is .Some(sl_ol) {
+                    if counts[sl_ol] > 0 {
+                        counts[sl_ol] -= 1
+                        if counts[sl_ol] > 0 {
+                            heap_push(mut heap, HeapEntry { count: counts[sl_ol], pair: old_l })
+                        }
+                    }
+                }
+            }
+            if right >= 0 {
+                let r = right.to_u64()
+                let old_r = pair_key(b, tok[r])
+                if pair_to_slot.get_cloned(old_r) is .Some(sl_or) {
+                    if counts[sl_or] > 0 {
+                        counts[sl_or] -= 1
+                        if counts[sl_or] > 0 {
+                            heap_push(mut heap, HeapEntry { count: counts[sl_or], pair: old_r })
+                        }
+                    }
+                }
+            }
+            if counts[best_slot] > 0 {
+                counts[best_slot] -= 1
+            }
+
+            tok[p] = new_id
+            alive[q] = 0
+            next[p] = right
+            if right >= 0 {
+                prev[right.to_u64()] = p.to_i32()
+            }
+
+            if left >= 0 {
+                let l = left.to_u64()
+                let new_l = pair_key(tok[l], new_id)
+                let sl_nl: u64 = 0
+                if pair_to_slot.get_cloned(new_l) is .Some(ex) {
+                    sl_nl = ex
+                } else {
+                    sl_nl = counts.len()
+                    pair_to_slot.insert(new_l, sl_nl)
+                    slot_pair.push(new_l)
+                    counts.push(0)
+                    occ.push([])
+                }
+                counts[sl_nl] += 1
+                occ[sl_nl].push(l.to_u32())
+                heap_push(mut heap, HeapEntry { count: counts[sl_nl], pair: new_l })
+            }
+            if right >= 0 {
+                let r = right.to_u64()
+                let new_r = pair_key(new_id, tok[r])
+                let sl_nr: u64 = 0
+                if pair_to_slot.get_cloned(new_r) is .Some(ex) {
+                    sl_nr = ex
+                } else {
+                    sl_nr = counts.len()
+                    pair_to_slot.insert(new_r, sl_nr)
+                    slot_pair.push(new_r)
+                    counts.push(0)
+                    occ.push([])
+                }
+                counts[sl_nr] += 1
+                occ[sl_nr].push(p.to_u32())
+                heap_push(mut heap, HeapEntry { count: counts[sl_nr], pair: new_r })
+            }
+        }
+        m += 1
+    }
+
+    merges
+}
+
+fn encode_chunk(data: [u8], start: u64, end: u64, merge_rank: Map<u32, u32>, mut out: Vec<u32>, mut cur: Vec<u32>, mut nxt: Vec<u32>) {
+    cur.clear()
+    let i: u64 = start
+    while i < end {
+        cur.push(data[i].to_u32())
+        i += 1
+    }
+    while cur.len() >= 2 {
+        let best_rank: u32 = 0xFFFFFFFF
+        let best_pair: u32 = 0
+        let j: u64 = 0
+        let lim = cur.len() - 1
+        while j < lim {
+            let pk = pair_key(cur[j], cur[j + 1])
+            if merge_rank.get_cloned(pk) is .Some(r) {
+                if r < best_rank {
+                    best_rank = r
+                    best_pair = pk
+                }
+            }
+            j += 1
+        }
+        if best_rank == 0xFFFFFFFF {
+            break
+        }
+        let a: u32 = best_pair >> 16
+        let b: u32 = best_pair & 0xFFFF
+        let new_id: u32 = 256 + best_rank
+        nxt.clear()
+        let k: u64 = 0
+        let ln = cur.len()
+        while k < ln {
+            if k + 1 < ln && cur[k] == a && cur[k + 1] == b {
+                nxt.push(new_id)
+                k += 2
+            } else {
+                nxt.push(cur[k])
+                k += 1
+            }
+        }
+        cur.clear()
+        let c: u64 = 0
+        while c < nxt.len() {
+            cur.push(nxt[c])
+            c += 1
+        }
+    }
+    let m: u64 = 0
+    while m < cur.len() {
+        out.push(cur[m])
+        m += 1
+    }
+}
+
+fn encode_all(data: [u8], starts: [u64], ends: [u64], merge_rank: Map<u32, u32>, mut out: Vec<u32>, mut cur: Vec<u32>, mut nxt: Vec<u32>) {
+    out.clear()
+    let ci: u64 = 0
+    while ci < starts.len() {
+        encode_chunk(data, starts[ci], ends[ci], merge_rank, mut out, mut cur, mut nxt)
+        ci += 1
+    }
+}
+
+fn decode_all(ids: [u32], vocab: Vec<Vec<u8>>, mut out: Vec<u8>) {
+    out.clear()
+    let i: u64 = 0
+    while i < ids.len() {
+        let piece = vocab[ids[i].to_u64()]
+        let j: u64 = 0
+        while j < piece.len() {
+            out.push(piece[j])
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.write_out("Usage: task2_blood <data_dir> [label]\n")?
+            return 1
+        }
+        let data_dir = args[0].clone()
+        let label = if args.len() >= 2 { args[1].clone() } else { "blood-release-1t".clone() }
+
+        let train_bytes = std.sys.Fs.read("$data_dir/train_500kb.txt")?
+        let eval_bytes = std.sys.Fs.read("$data_dir/eval_1mb.txt")?
+        let mem_load = read_proc_mem_kb()
+
+        let t0 = std.sys.Clock.now()
+        let merges = train_bpe(train_bytes, NUM_MERGES)
+        let train_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+
+        let merge_rank: Map<u32, u32> = Map.new()
+        let merge_keys: Vec<u32> = Vec.with_capacity(merges.len())
+        let mi: u64 = 0
+        while mi < merges.len() {
+            let pk = pair_key(merges[mi].a, merges[mi].b)
+            merge_rank.insert(pk, mi.to_u32())
+            merge_keys.push(pk)
+            mi += 1
+        }
+        let merges_checksum = fnv1a_u32_seq(merge_keys)
+
+        // Build vocab bytes
+        let vocab: Vec<Vec<u8>> = Vec.with_capacity(256 + merges.len())
+        let bi: u64 = 0
+        while bi < 256 {
+            let v: Vec<u8> = [bi.to_u8()]
+            vocab.push(v)
+            bi += 1
+        }
+        let mj: u64 = 0
+        while mj < merges.len() {
+            let va = vocab[merges[mj].a.to_u64()]
+            let vb = vocab[merges[mj].b.to_u64()]
+            let entry: Vec<u8> = Vec.with_capacity(va.len() + vb.len())
+            for x in va { entry.push(x) }
+            for x in vb { entry.push(x) }
+            vocab.push(entry)
+            mj += 1
+        }
+
+        // Precompute line boundaries (keep '\n')
+        let starts: Vec<u64> = []
+        let ends: Vec<u64> = []
+        let st: u64 = 0
+        let ei: u64 = 0
+        while ei < eval_bytes.len() {
+            if eval_bytes[ei] == 10 {
+                starts.push(st)
+                ends.push(ei + 1)
+                st = ei + 1
+            }
+            ei += 1
+        }
+        if st < eval_bytes.len() {
+            starts.push(st)
+            ends.push(eval_bytes.len())
+        }
+
+        let enc_out: Vec<u32> = Vec.with_capacity(eval_bytes.len())
+        let cur: Vec<u32> = Vec.with_capacity(512)
+        let nxt: Vec<u32> = Vec.with_capacity(512)
+        let dec_out: Vec<u8> = Vec.with_capacity(eval_bytes.len())
+
+        // Warmup
+        encode_all(eval_bytes, starts, ends, merge_rank, mut enc_out, mut cur, mut nxt)
+        decode_all(enc_out, vocab, mut dec_out)
+        let dec_ok = bytes_equal(dec_out, eval_bytes)
+
+        let enc_times: Vec<f64> = Vec.with_capacity(EVAL_RUNS)
+        let dec_times: Vec<f64> = Vec.with_capacity(EVAL_RUNS)
+
+        let r: u64 = 0
+        while r < EVAL_RUNS {
+            let te0 = std.sys.Clock.now()
+            encode_all(eval_bytes, starts, ends, merge_rank, mut enc_out, mut cur, mut nxt)
+            let te_ms = (std.sys.Clock.now() - te0).to_f64() / 1_000_000.0
+            let _ = std.u64.black_box(enc_out.len())
+            enc_times.push(te_ms)
+
+            let td0 = std.sys.Clock.now()
+            decode_all(enc_out, vocab, mut dec_out)
+            let td_ms = (std.sys.Clock.now() - td0).to_f64() / 1_000_000.0
+            let _ = std.u64.black_box(dec_out.len())
+            dec_times.push(td_ms)
+            r += 1
+        }
+
+        let mem_after = read_proc_mem_kb()
+        let enc_checksum = fnv1a_u32_seq(enc_out)
+        let eval_mb: f64 = eval_bytes.len().to_f64() / 1_000_000.0
+
+        std.perf.stats.sort_f64(mut enc_times)
+        std.perf.stats.sort_f64(mut dec_times)
+        let enc_med = 0.5 * (enc_times[EVAL_RUNS / 2 - 1] + enc_times[EVAL_RUNS / 2])
+        let dec_med = 0.5 * (dec_times[EVAL_RUNS / 2 - 1] + dec_times[EVAL_RUNS / 2])
+        let p95_idx = ((EVAL_RUNS - 1).to_f64() * 0.95).to_u64()
+        let enc_p95 = enc_times[p95_idx]
+        let dec_p95 = dec_times[p95_idx]
+        let enc_mb_s = eval_mb / (enc_med / 1000.0)
+        let dec_mb_s = eval_mb / (dec_med / 1000.0)
+        let dec_ok_str = if dec_ok { "true" } else { "false" }
+
+        let out = "{\"lang\":\"$label\",\"train_ms\":$train_ms,\"merges_checksum\":$merges_checksum,\"total_tokens\":${enc_out.len()},\"encode_checksum\":$enc_checksum,\"decode_exact\":$dec_ok_str,\"encode_median_ms\":$enc_med,\"encode_p95_ms\":$enc_p95,\"encode_mb_s\":$enc_mb_s,\"decode_median_ms\":$dec_med,\"decode_p95_ms\":$dec_p95,\"decode_mb_s\":$dec_mb_s,\"rss_post_load_kb\":${mem_load.rss_kb},\"rss_post_eval_kb\":${mem_after.rss_kb},\"hwm_peak_kb\":${mem_after.hwm_kb}}\n"
+        std.sys.Stdio.write_out(out)?
+        0
+    }
+}
