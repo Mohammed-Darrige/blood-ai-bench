@@ -528,3 +528,64 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         0
     }
 }
+
+test "bpe_heap_and_multilingual_roundtrip" {
+    // Heap must order by (count DESC, pair ASC)
+    let h: Vec<HeapEntry> = []
+    heap_push(mut h, HeapEntry { count: 5, pair: 20 })
+    heap_push(mut h, HeapEntry { count: 5, pair: 10 })
+    heap_push(mut h, HeapEntry { count: 9, pair: 30 })
+    let p1 = heap_pop(mut h)
+    let p2 = heap_pop(mut h)
+    let p3 = heap_pop(mut h)
+    if p1 is .Some(v) { assert(v.count == 9 && v.pair == 30) } else { assert(false) }
+    if p2 is .Some(v) { assert(v.count == 5 && v.pair == 10) } else { assert(false) }
+    if p3 is .Some(v) { assert(v.count == 5 && v.pair == 20) } else { assert(false) }
+
+    // Lossless UTF-8 round-trip across TR / EN / AR / Emoji
+    let corpus = std.bytes.of_str("Yapay zeka sistemleri hızlı, ölçülebilir ve doğru çalışmalıdır. Türkçe çözümleme 🚀\n")
+    let merges = train_bpe(corpus, 32)
+    let merge_rank: Map<u32, u32> = Map.new()
+    let mi: u64 = 0
+    while mi < merges.len() {
+        merge_rank.insert(pair_key(merges[mi].a, merges[mi].b), mi.to_u32())
+        mi += 1
+    }
+    let vocab: Vec<Vec<u8>> = Vec.with_capacity(256 + merges.len())
+    let bi: u64 = 0
+    while bi < 256 {
+        let v: Vec<u8> = [bi.to_u8()]
+        vocab.push(v)
+        bi += 1
+    }
+    let mj: u64 = 0
+    while mj < merges.len() {
+        let va = vocab[merges[mj].a.to_u64()]
+        let vb = vocab[merges[mj].b.to_u64()]
+        let entry: Vec<u8> = Vec.with_capacity(va.len() + vb.len())
+        for x in va { entry.push(x) }
+        for x in vb { entry.push(x) }
+        vocab.push(entry)
+        mj += 1
+    }
+    let cases: Vec<str> = [
+        "",
+        "a",
+        "aaaaaa",
+        "Türkçe çğışöü ÇĞİŞÖÜ çözümleyebileceklerimizden",
+        "ذَكاء اصطناعي ومعالجة اللغة الطبيعية",
+        "Emoji & symbols: 🚀📊⚡ ✅🔒 ₺1.250,00 €42.50",
+    ]
+    let out: Vec<u32> = []
+    let cur: Vec<u32> = []
+    let nxt: Vec<u32> = []
+    let dec: Vec<u8> = []
+    for s in cases {
+        let raw = std.bytes.of_str(s)
+        let starts: Vec<u64> = [0]
+        let ends: Vec<u64> = [raw.len()]
+        encode_all(raw, starts, ends, merge_rank, mut out, mut cur, mut nxt)
+        decode_all(out, vocab, mut dec)
+        assert(bytes_equal(dec, raw))
+    }
+}

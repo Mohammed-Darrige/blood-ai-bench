@@ -481,3 +481,30 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         0
     }
 }
+
+test "fnv1a_and_tiebreak_invariants" {
+    let b1 = std.bytes.of_str("yapay")
+    let b2 = std.bytes.of_str("yapay")
+    let b3 = std.bytes.of_str("zeka")
+    let h1 = fnv1a_range(b1, 0, b1.len())
+    let h2 = fnv1a_range(b2, 0, b2.len())
+    let h3 = fnv1a_range(b3, 0, b3.len())
+    assert(h1 == h2)
+    assert(h1 != h3)
+
+    // Higher score sorts first; equal scores tie-break by ascending doc_id
+    let a = ScoreF64 { doc_id: 2, score: 1.5 }
+    let b = ScoreF64 { doc_id: 5, score: 1.5 }
+    let c = ScoreF64 { doc_id: 9, score: 2.0 }
+    assert(cmp_f64_desc(c, a) == .Less)
+    assert(cmp_f64_desc(a, b) == .Less)
+
+    // Top-K insertion maintains sorted descending order and cap
+    let top: Vec<ScoreF64> = []
+    insert_top_f64(mut top, ScoreF64 { doc_id: 4, score: 0.5 }, 2)
+    insert_top_f64(mut top, ScoreF64 { doc_id: 2, score: 1.0 }, 2)
+    insert_top_f64(mut top, ScoreF64 { doc_id: 1, score: 1.0 }, 2)
+    assert(top.len() == 2)
+    assert(top[0].doc_id == 1)
+    assert(top[1].doc_id == 2)
+}
